@@ -2347,6 +2347,12 @@ class RetrieveHass:
         if end <= start or self.freq <= pd.Timedelta(0):
             self.logger.error("Invalid InfluxDB v3 query window or frequency")
             return False
+        minute = pd.Timedelta(minutes=1)
+        interval = (
+            f"{self.freq // minute} minutes"
+            if self.freq % minute == pd.Timedelta(0)
+            else f"{self.freq.value} nanoseconds"
+        )
         ssl_arg = None
         if self.influxdb_use_ssl:
             if self.influxdb_verify_ssl is False:
@@ -2443,13 +2449,18 @@ class RetrieveHass:
                             return None
                         parts = []
                         cursor = window_start
+                        # Never split an epoch-aligned bucket between server averages.
+                        step = self.freq * max(1, min(100000, pd.Timedelta(days=1) // self.freq))
                         while cursor < end:
-                            stop = min(cursor + pd.Timedelta(days=1), end)
+                            stop = min(cursor.floor(self.freq) + step, end)
                             sql = (
-                                f'SELECT "time", "value" FROM "{identifier(measurement)}" '
+                                f"SELECT DATE_BIN(INTERVAL '{interval}', "
+                                '"time", TIMESTAMP \'1970-01-01T00:00:00Z\') AS "time", '
+                                f'AVG("value") AS "mean_value" FROM "{identifier(measurement)}" '
                                 f"WHERE {predicate} "
                                 f"AND \"time\" >= '{cursor.isoformat()}Z' "
-                                f"AND \"time\" < '{stop.isoformat()}Z' LIMIT 100001"
+                                f"AND \"time\" < '{stop.isoformat()}Z' "
+                                "GROUP BY 1 ORDER BY 1 LIMIT 100001"
                             )
                             batch = await query(session, sql)
                             if len(batch) > 100000:
@@ -2458,17 +2469,34 @@ class RetrieveHass:
                             if batch:
                                 try:
                                     frame = pd.DataFrame(batch)
-                                    frame["time"] = pd.to_datetime(
-                                        frame["time"], utc=True, errors="raise"
-                                    )
-                                    frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
-                                    if frame["time"].isna().any():
+                                    if (
+                                        not frame["time"]
+                                        .map(lambda value: isinstance(value, str))
+                                        .all()
+                                    ):
                                         raise ValueError("invalid timestamp")
-                                    parts.append(
-                                        frame.set_index("time")["value"]
-                                        .resample(self.freq, origin="epoch")
-                                        .agg(["sum", "count"])
+                                    frame["time"] = pd.to_datetime(
+                                        frame["time"], format="mixed", utc=True, errors="raise"
                                     )
+                                    timestamps = frame["time"]
+                                    lo = cursor.floor(self.freq).tz_localize("UTC")
+                                    hi = (
+                                        (stop - pd.Timedelta(nanoseconds=1))
+                                        .floor(self.freq)
+                                        .tz_localize("UTC")
+                                    )
+                                    if (
+                                        timestamps.isna().any()
+                                        or (timestamps < lo).any()
+                                        or (timestamps > hi).any()
+                                        or (timestamps != timestamps.dt.floor(self.freq)).any()
+                                        or timestamps.duplicated().any()
+                                    ):
+                                        raise ValueError("invalid timestamp")
+                                    frame["mean_value"] = pd.to_numeric(
+                                        frame["mean_value"], errors="coerce"
+                                    )
+                                    parts.append(frame.set_index("time")["mean_value"])
                                 except (KeyError, TypeError, ValueError, OverflowError):
                                     self.logger.error("InfluxDB v3 returned invalid sensor data")
                                     raise _InfluxReadStopped() from None
@@ -2477,10 +2505,7 @@ class RetrieveHass:
                             cache[key] = None
                             return None
                         try:
-                            aggregates = pd.concat(parts).groupby(level=0).sum()
-                            series = aggregates["sum"].div(
-                                aggregates["count"].replace(0, float("nan"))
-                            )
+                            series = pd.concat(parts).sort_index()
                             last = (end.tz_localize("UTC") - pd.Timedelta(nanoseconds=1)).floor(
                                 self.freq
                             )

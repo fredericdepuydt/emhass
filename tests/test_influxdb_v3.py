@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from unittest.mock import AsyncMock
 
 import pandas as pd
@@ -91,9 +92,8 @@ def test_v3_queries_domains_and_aggregates(monkeypatch):
             return orjson.dumps([{"entity_id": "same"}])
         return orjson.dumps(
             [
-                {"time": "2020-01-01T00:01:00Z", "value": 2},
-                {"time": "2020-01-01T00:02:00Z", "value": 4},
-                {"time": "2020-01-01T01:00:00Z", "value": 8},
+                {"time": "2020-01-01T00:00:00Z", "mean_value": 3},
+                {"time": "2020-01-01T01:00:00Z", "mean_value": 8},
             ]
         )
 
@@ -114,7 +114,9 @@ def test_v3_queries_domains_and_aggregates(monkeypatch):
         )
     )
     data_queries = [c[1]["json"]["q"] for c in calls if "LIMIT 100001" in c[1]["json"]["q"]]
+    assert data_queries
     assert all("\"domain\" = 'input_number'" in q for q in data_queries)
+    assert all("\"entity_id\" = 'same'" in q for q in data_queries)
     assert all("+00:00Z" not in q for q in data_queries)
     assert calls[0][1]["headers"] == {"Authorization": "Bearer token"}
     assert calls[0][1]["allow_redirects"] is False
@@ -191,7 +193,7 @@ def test_v3_metadata_skips_unrelated_tables_and_escapes_identifiers(monkeypatch)
         if "information_schema" in sql:
             return 200, metadata('odd"table') + [{"table_name": "unrelated", "column_name": "time"}]
         if "LIMIT 100001" in sql:
-            return 200, [{"time": "2020-01-01T00:00:00Z", "value": 5}]
+            return 200, [{"time": "2020-01-01T00:00:00Z", "mean_value": 5}]
         return 200, [{"entity_id": "a'b"}]
 
     obj, calls = mock_v3(monkeypatch, respond)
@@ -208,27 +210,121 @@ def test_v3_invalid_metadata_fails(monkeypatch):
     obj._get_data_rest_api.assert_not_awaited()
 
 
-def test_v3_daily_batch_boundary_weighted_mean(monkeypatch):
+def test_v3_sql_means_match_v1_fill_across_batches(monkeypatch):
+    # Midnight falls inside an epoch-aligned 50-minute bucket. Unequal sample
+    # counts on either side expose averaging partial means without weighting.
+    raw = pd.Series(
+        [2.0, 4.0, 6.0, 10.0, 12.0, 20.0],
+        index=pd.to_datetime(
+            [
+                "2020-01-01T00:03:00Z",
+                "2020-01-01T00:11:00Z",
+                "2020-01-01T23:50:00Z",
+                "2020-01-02T00:05:00Z",
+                "2020-01-02T00:10:00Z",
+                "2020-01-02T03:12:00Z",
+            ],
+            utc=True,
+        ),
+    )
+    frequency = pd.Timedelta(minutes=50)
+
     def respond(sql):
         if "information_schema" in sql:
             return 200, metadata()
         if "LIMIT 100001" not in sql:
             return 200, [{"entity_id": "a"}]
-        if "2020-01-01T00:00:00Z" in sql:
-            return 200, [{"time": "2020-01-01T23:50:00Z", "value": 2}]
+        bounds = re.findall(r"\"time\"\s*(?:>=|<)\s*'([^']+)'", sql, re.I)
+        assert len(bounds) == 2
+        start, end = (pd.Timestamp(bound) for bound in bounds)
+        selected = raw[(raw.index >= start) & (raw.index < end)]
+        grouped = selected.resample(frequency, origin="epoch").mean().dropna()
         return 200, [
-            {"time": "2020-01-02T00:05:00Z", "value": 4},
-            {"time": "2020-01-02T00:10:00Z", "value": 6},
+            {"time": time.isoformat(), "mean_value": value} for time, value in grouped.items()
         ]
 
     obj, calls = mock_v3(monkeypatch, respond)
-    obj.freq = pd.Timedelta(minutes=50)
+    obj.freq = frequency
     assert asyncio.run(obj.get_data(pd.date_range("2020-01-01", periods=2), ["sensor.a"]))
     queries = [sql for sql in calls if "LIMIT 100001" in sql]
-    assert len(queries) == 2
-    assert "< '2020-01-02T00:00:00Z'" in queries[0]
-    assert ">= '2020-01-02T00:00:00Z'" in queries[1]
-    assert obj.df_final.loc[pd.Timestamp("2020-01-01T23:40:00Z"), "sensor.a"] == 4
+    assert len(queries) >= 2
+    assert all("date_bin" in sql.lower() and "avg(" in sql.lower() for sql in queries)
+    assert all("INTERVAL '50 minutes'" in sql for sql in queries)
+    expected = raw.resample(frequency, origin="epoch").mean()
+    end = pd.Timestamp("2020-01-03T00:00:00Z")
+    last = (end - pd.Timedelta(nanoseconds=1)).floor(frequency)
+    expected = expected.reindex(pd.date_range(expected.index[0], last, freq=frequency)).ffill()
+    pd.testing.assert_series_equal(obj.df_final["sensor.a"], expected, check_names=False)
+    assert obj.df_final.loc[pd.Timestamp("2020-01-01T23:40:00Z"), "sensor.a"] == pytest.approx(
+        28 / 3
+    )
+
+
+@pytest.mark.parametrize("frequency", [pd.Timedelta(seconds=30), pd.Timedelta(seconds=90)])
+def test_v3_accepts_non_whole_minute_frequency(monkeypatch, frequency):
+    def respond(sql):
+        if "information_schema" in sql:
+            return 200, metadata()
+        if "LIMIT 100001" not in sql:
+            return 200, [{"entity_id": "a"}]
+        return 200, [{"time": "2020-01-01T00:00:00Z", "mean_value": 5}]
+
+    obj, calls = mock_v3(monkeypatch, respond)
+    obj.freq = frequency
+    assert asyncio.run(obj.get_data(pd.date_range("2020-01-01", periods=1), ["sensor.a"]))
+    assert any(f"INTERVAL '{frequency.value} nanoseconds'" in sql for sql in calls)
+
+
+@pytest.mark.parametrize("bad_time", ["2019-12-31T23:30:00Z", "2020-01-02T00:00:00Z"])
+def test_v3_rejects_out_of_range_aggregate(monkeypatch, bad_time):
+    def respond(sql):
+        if "information_schema" in sql:
+            return 200, metadata()
+        if "LIMIT 100001" not in sql:
+            return 200, [{"entity_id": "a"}]
+        return 200, [{"time": bad_time, "mean_value": 5}]
+
+    obj, _ = mock_v3(monkeypatch, respond)
+    assert not asyncio.run(obj.get_data(pd.date_range("2020-01-01", periods=1), ["sensor.a"]))
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        ["2020-01-01T00:00:00Z", "2020-01-01T01:00:00+01:00"],
+        ["not-a-timestamp"],
+        [None],
+    ],
+)
+def test_v3_rejects_duplicate_or_invalid_timestamps(monkeypatch, times):
+    def respond(sql):
+        if "information_schema" in sql:
+            return 200, metadata()
+        if "LIMIT 100001" not in sql:
+            return 200, [{"entity_id": "a"}]
+        return 200, [{"time": time, "mean_value": 5} for time in times]
+
+    obj, _ = mock_v3(monkeypatch, respond)
+    assert not asyncio.run(obj.get_data(pd.date_range("2020-01-01", periods=1), ["sensor.a"]))
+
+
+def test_v3_parses_mixed_fractional_and_offset_timestamps(monkeypatch):
+    def respond(sql):
+        if "information_schema" in sql:
+            return 200, metadata()
+        if "LIMIT 100001" not in sql:
+            return 200, [{"entity_id": "a"}]
+        return 200, [
+            {"time": "2020-01-01T00:00:00Z", "mean_value": 1},
+            {"time": "2020-01-01T01:30:00.000000+01:00", "mean_value": 2},
+            {"time": "2020-01-01T01:00:00.000Z", "mean_value": 3},
+        ]
+
+    obj, _ = mock_v3(monkeypatch, respond)
+    assert asyncio.run(obj.get_data(pd.date_range("2020-01-01", periods=1), ["sensor.a"]))
+    for minute, value in [(0, 1), (30, 2), (60, 3)]:
+        timestamp = pd.Timestamp("2020-01-01T00:00:00Z") + pd.Timedelta(minutes=minute)
+        assert obj.df_final.loc[timestamp, "sensor.a"] == value
 
 
 def test_v3_expression_across_dst_fold(monkeypatch):
@@ -238,10 +334,13 @@ def test_v3_expression_across_dst_fold(monkeypatch):
         if "LIMIT 100001" not in sql:
             return 200, [{"entity_id": "a"}]
         value = 5 if "'a'" in sql else 2
-        return 200, [
-            {"time": "2020-10-25T00:00:00Z", "value": value},
-            {"time": "2020-10-25T01:00:00Z", "value": value + 1},
+        bounds = re.findall(r"\"time\"\s*(?:>=|<)\s*'([^']+)'", sql, re.I)
+        start, end = (pd.Timestamp(bound) for bound in bounds)
+        rows = [
+            {"time": "2020-10-25T00:00:00Z", "mean_value": value},
+            {"time": "2020-10-25T01:00:00Z", "mean_value": value + 1},
         ]
+        return 200, [row for row in rows if start <= pd.Timestamp(row["time"]) < end]
 
     obj, _ = mock_v3(monkeypatch, respond)
     expression = "{{'sensor.a' - 'sensor.b'}}"
