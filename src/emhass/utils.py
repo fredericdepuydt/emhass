@@ -9516,6 +9516,7 @@ class SettingsError(ValueError):
 # configured InfluxDB server, which a request cannot change.
 RUNTIME_DENIED_KEYS: frozenset[str] = frozenset(
     {
+        "influxdb_version",
         "influxdb_host",
         "influxdb_port",
         "influxdb_database",

@@ -128,6 +128,25 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(params["plant_conf"]["battery_charge_efficiency"], 0.95)
 
+    async def test_influxdb_version_config(self):
+        config = await utils.build_config(emhass_conf, logger, emhass_conf["defaults_path"])
+        self.assertEqual(config["influxdb_version"], "v1")
+        for version in ("v1", "v3"):
+            config["influxdb_version"] = version
+            params = await utils.build_params(emhass_conf, {}, config, logger)
+            self.assertEqual(params["retrieve_hass_conf"]["influxdb_version"], version)
+
+        definitions = json.loads(
+            (emhass_conf["root_path"] / "static/data/param_definitions.json").read_text()
+        )
+        definition = next(
+            group["influxdb_version"]
+            for group in definitions.values()
+            if "influxdb_version" in group
+        )
+        self.assertEqual(definition["default_value"], "v1")
+        self.assertEqual(definition["select_options"], ["v1", "v3"])
+
     async def test_get_yaml_parse(self):
         # Test get_yaml_parse with only secrets
         params = {}

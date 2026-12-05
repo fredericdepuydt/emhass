@@ -38,6 +38,7 @@
   ],
   "use_websocket": false,
   "use_influxdb": false,
+  "influxdb_version": "v1",
   "influxdb_host": "localhost",
   "influxdb_port": 8086,
   "influxdb_database": "homeassistant",

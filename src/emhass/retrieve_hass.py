@@ -1045,6 +1045,7 @@ class RetrieveHass:
         self.use_influxdb = db_flag(self.params.get("retrieve_hass_conf", {}), "use_influxdb")
         if self.use_influxdb:
             influx_conf = self.params.get("retrieve_hass_conf", {})
+            self.influxdb_version = influx_conf.get("influxdb_version", "v1")
             self.influxdb_host = influx_conf.get("influxdb_host", "localhost")
             self.influxdb_port = influx_conf.get("influxdb_port", 8086)
             self.influxdb_username = influx_conf.get("influxdb_username", "")
@@ -1417,6 +1418,12 @@ class RetrieveHass:
         self.marker_buckets = {}
         # Use InfluxDB if configured (Prioritize over WebSocket/REST for history)
         if self.use_influxdb:
+            version = self.influxdb_version
+            if version not in ("v1", "v3"):
+                self.logger.error("Invalid InfluxDB version; expected v1 or v3")
+                return False
+            if version == "v3":
+                return await self._get_data_influxdb_v3(days_list, var_list)
             return await self._get_data_influxdb_off_loop(days_list, var_list)
 
         # Use VictoriaMetrics if configured (same role as InfluxDB: long history for ML)
@@ -2329,6 +2336,196 @@ class RetrieveHass:
         except Exception as e:
             # The type only: an error reply's code and message come from the server
             self.logger.error(f"Failed to get data via WebSocket: {type(e).__name__}")
+            return False
+
+    async def _get_data_influxdb_v3(self, days_list: pd.date_range, var_list: list) -> bool:
+        """Retrieve native SQL results, failing closed on query or response errors."""
+        if not days_list.size:
+            self.logger.error("Empty days_list provided")
+            return False
+        start, _, end = self._utc_query_window(days_list)
+        if end <= start or self.freq <= pd.Timedelta(0):
+            self.logger.error("Invalid InfluxDB v3 query window or frequency")
+            return False
+        ssl_arg = None
+        if self.influxdb_use_ssl:
+            if self.influxdb_verify_ssl is False:
+                ssl_arg = False
+            elif isinstance(self.influxdb_verify_ssl, str):
+                ssl_arg = await db_aiohttp_ssl(self.influxdb_verify_ssl, "influxdb_verify_ssl")
+                if ssl_arg is None:
+                    self.logger.error(db_ca_unusable("InfluxDB"))
+                    return False
+        scheme = "https" if self.influxdb_use_ssl else "http"
+        url = f"{scheme}://{self.influxdb_host}:{self.influxdb_port}/api/v3/query_sql"
+        headers = (
+            {"Authorization": f"Bearer {self.influxdb_password}"} if self.influxdb_password else {}
+        )
+
+        def literal(value):
+            return str(value).replace("'", "''")
+
+        def identifier(value):
+            return str(value).replace('"', '""')
+
+        async def query(session, sql):
+            try:
+                async with session.post(
+                    url,
+                    json={"db": self.influxdb_database, "q": sql, "format": "json"},
+                    headers=headers,
+                    ssl=ssl_arg,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        raise ValueError("HTTP error")
+                    body = await read_bounded(response, MAX_HISTORY_REPLY_BYTES)
+                    if body is None:
+                        raise ValueError("reply too large")
+                    rows = orjson.loads(body)
+                    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                        raise ValueError("invalid reply")
+                    return rows
+            except (aiohttp.ClientError, TimeoutError, ValueError, TypeError):
+                self.logger.error("InfluxDB v3 query failed or returned an invalid response")
+                raise _InfluxReadStopped() from None
+
+        try:
+            async with asyncio.timeout(INFLUXDB_READ_DEADLINE_S):
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=INFLUXDB_READ_DEADLINE_S)
+                ) as session:
+                    tables = await query(
+                        session,
+                        "SELECT table_name, column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'iox' AND column_name IN ('entity_id', 'value', 'domain')",
+                    )
+                    columns = {}
+                    for row in tables:
+                        if not isinstance(row.get("table_name"), str) or not isinstance(
+                            row.get("column_name"), str
+                        ):
+                            raise _InfluxReadStopped()
+                        columns.setdefault(row["table_name"], set()).add(row["column_name"])
+                    names = [
+                        name for name, cols in columns.items() if {"entity_id", "value"} <= cols
+                    ]
+                    priority = ["EUR/kWh", "€/kWh", "W", "EUR", "€", "%", "A", "V"]
+                    names = [n for n in priority if n in names] + [
+                        n for n in names if n not in priority
+                    ]
+                    cache = {}
+
+                    async def fetch(sensor, window_start):
+                        key = (sensor, window_start)
+                        if key in cache:
+                            return cache[key]
+                        domain, separator, entity = sensor.partition(".")
+                        if not separator:
+                            domain, entity = "sensor", sensor
+                        measurement = None
+                        predicate = None
+                        for name in names:
+                            if "domain" not in columns[name] and domain != "sensor":
+                                continue
+                            predicate = f"\"entity_id\" = '{literal(entity)}'"
+                            if "domain" in columns[name]:
+                                predicate += f" AND \"domain\" = '{literal(domain)}'"
+                            sql = (
+                                f'SELECT "entity_id" FROM "{identifier(name)}" '
+                                f"WHERE {predicate} LIMIT 1"
+                            )
+                            if await query(session, sql):
+                                measurement = name
+                                break
+                        if measurement is None:
+                            cache[key] = None
+                            return None
+                        parts = []
+                        cursor = window_start
+                        while cursor < end:
+                            stop = min(cursor + pd.Timedelta(days=1), end)
+                            sql = (
+                                f'SELECT "time", "value" FROM "{identifier(measurement)}" '
+                                f"WHERE {predicate} "
+                                f"AND \"time\" >= '{cursor.isoformat()}Z' "
+                                f"AND \"time\" < '{stop.isoformat()}Z' LIMIT 100001"
+                            )
+                            batch = await query(session, sql)
+                            if len(batch) > 100000:
+                                self.logger.error("InfluxDB v3 batch exceeds row limit")
+                                raise _InfluxReadStopped()
+                            if batch:
+                                try:
+                                    frame = pd.DataFrame(batch)
+                                    frame["time"] = pd.to_datetime(
+                                        frame["time"], utc=True, errors="raise"
+                                    )
+                                    frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+                                    if frame["time"].isna().any():
+                                        raise ValueError("invalid timestamp")
+                                    parts.append(
+                                        frame.set_index("time")["value"]
+                                        .resample(self.freq, origin="epoch")
+                                        .agg(["sum", "count"])
+                                    )
+                                except (KeyError, TypeError, ValueError, OverflowError):
+                                    self.logger.error("InfluxDB v3 returned invalid sensor data")
+                                    raise _InfluxReadStopped() from None
+                            cursor = stop
+                        if not parts:
+                            cache[key] = None
+                            return None
+                        try:
+                            aggregates = pd.concat(parts).groupby(level=0).sum()
+                            series = aggregates["sum"].div(
+                                aggregates["count"].replace(0, float("nan"))
+                            )
+                            last = (end.tz_localize("UTC") - pd.Timedelta(nanoseconds=1)).floor(
+                                self.freq
+                            )
+                            series = series.reindex(
+                                pd.date_range(series.index[0], last, freq=self.freq)
+                            ).ffill()
+                            cache[key] = series.to_frame(sensor)
+                            return cache[key]
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            self.logger.error("InfluxDB v3 returned invalid sensor data")
+                            raise _InfluxReadStopped() from None
+
+                    frames = []
+                    expression_cache = {}
+                    for variable in filter(None, var_list):
+                        if self._is_influx_expression(variable):
+                            try:
+                                _, entities, _ = self._extract_influx_expression_entities(variable)
+                            except ValueError:
+                                self.logger.error("Invalid InfluxDB v3 expression")
+                                return False
+                            for entity in entities:
+                                if entity not in expression_cache:
+                                    expression_cache[entity] = await fetch(
+                                        entity, start - INFLUX_EXPRESSION_LOOKBACK
+                                    )
+                            frame = self._build_influx_expression_df(
+                                None,
+                                variable,
+                                start,
+                                end,
+                                {},
+                                fetch_fn=lambda _client, entity, _start, _end: expression_cache[
+                                    entity
+                                ],
+                            )
+                            if frame is None or frame.empty:
+                                return False
+                        else:
+                            frame = await fetch(variable, start)
+                        if frame is not None:
+                            frames.append(frame)
+                    return self._assemble_timeseries_source_df(frames, var_list, "InfluxDB v3")
+        except (TimeoutError, _InfluxReadStopped):
+            self.logger.error("InfluxDB v3 retrieval failed")
             return False
 
     def get_data_influxdb(

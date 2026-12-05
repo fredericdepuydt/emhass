@@ -26,6 +26,7 @@ See below for a list of associations between the parameters from `config_emhass.
 | retrieve_hass_conf |  continual_publish |  continual_publish | |
 | retrieve_hass_conf | | use_websocket | |
 | retrieve_hass_conf | | use_influxdb | |
+| retrieve_hass_conf | influxdb_version | influxdb_version | |
 | retrieve_hass_conf | | influxdb_host | |
 | retrieve_hass_conf | | influxdb_port | |
 | retrieve_hass_conf | | influxdb_username | |
